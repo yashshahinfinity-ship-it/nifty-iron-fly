@@ -375,12 +375,20 @@ def verify_pending(calls: list) -> int:
     if isinstance(d.columns, pd.MultiIndex):
         d.columns = d.columns.get_level_values(0)
     d = d.dropna(subset=["High", "Low", "Close"])
-    now, n = datetime.now(IST), 0
+    now, n, notes = datetime.now(IST), 0, []
     for c in pend:
         res = resolve_call(c, d, now)
         if res:
             store.update(c["last_date"], res, "Calls")
             n += 1
+        else:
+            have = str(d.index[-1].date()) if len(d) else "none"
+            if not any(d.index > pd.Timestamp(norm_date(c["last_date"]))):
+                notes.append(f"Call for {c.get('for_session')}: that session's NIFTY candle isn't in Yahoo's data yet "
+                             f"(latest available: {have}). Try again later.")
+            else:
+                notes.append(f"Call for {c.get('for_session')}: session still open. Verdict after 3:45 PM IST.")
+    st.session_state["grade_notes"] = notes
     return n
 
 
@@ -441,13 +449,19 @@ def grading_message(n: int):
     if n:
         st.success(f"Graded {n} call(s).")
         return
-    now = datetime.now(IST)
-    today_open = (now.hour, now.minute) < (15, 45) and now.weekday() < 5
-    pend_today = [c for c in calls() if c.get("status") == "PENDING" and c.get("for_session") == now.strftime("%Y-%m-%d")]
-    if pend_today and today_open:
-        st.info("Today's session is still open. The verdict is available after 3:45 PM IST.")
+    notes = st.session_state.get("grade_notes") or []
+    if notes:
+        st.info("Nothing graded yet:\n\n" + "\n\n".join(f"- {x}" for x in notes))
+        return
+    rows = [c for c in calls() if c.get("last_date")]
+    if rows:
+        last = sorted(rows, key=lambda c: c["last_date"])[-1]
+        st.info("No call is waiting to be graded. Your newest recorded call is for the session of "
+                f"**{last.get('for_session')}** (status: {last.get('status')}, signal: {last.get('signal')}). "
+                "If you pressed 'Get today's signal' on a later day and it is not listed, open the Scorecard tab "
+                "and check 'All recorded calls'.")
     else:
-        st.info("Nothing new to grade yet (no finished session waiting, or no data yet).")
+        st.info("No calls recorded yet. Press 'Get today's signal' first.")
 
 
 def render_verdict(full: bool):
@@ -571,15 +585,38 @@ with tab_sig:
         st.caption("No signal yet. Press the button.")
 
     st.divider()
-    st.subheader("Day-end verdict")
-    st.caption("Press this after 3:45 PM IST. It grades the latest call against what NIFTY actually did that day, "
-               "whether or not you took a trade. Every graded call is saved in your Scorecard.")
-    if st.button("Get day-end verdict", type="primary", key="verdict_btn", width="stretch"):
-        with st.spinner("Checking what the market did…"):
+    st.subheader("Day-end verdict + next call")
+    st.caption("Press this any time after 3:45 PM IST, even the next morning if you forgot. It does two things in order: "
+               "(1) grades every finished call against what NIFTY really did, whether or not you traded, then "
+               "(2) records the call for the next session. Everything is saved in your Scorecard.")
+    if st.button("Get day-end verdict + next call", type="primary", key="verdict_btn", width="stretch"):
+        result = {"n": None, "next": None, "err": []}
+        with st.spinner("Grading finished days, then making the next call (about a minute)…"):
             try:
-                grading_message(run_grading())
+                result["n"] = run_grading()
             except Exception as e:
-                st.error(f"Could not grade: {e}")
+                result["err"].append(f"Could not grade: {e}")
+            try:
+                compute_signal.clear()
+                new_sig = compute_signal(datetime.now(IST).strftime("%Y-%m-%d %H%M"))
+                st.session_state["sig"] = new_sig
+                log_call(new_sig)
+                result["next"] = new_sig
+            except Exception as e:
+                result["err"].append(f"Graded, but could not make the next call: {e}")
+        st.session_state["verdict_result"] = result
+        st.rerun()                                     # redraw so the new call shows in the signal block above
+
+    res = st.session_state.pop("verdict_result", None)
+    if res:
+        for e in res["err"]:
+            st.error(e)
+        if res["n"] is not None:
+            grading_message(res["n"])
+        if res["next"]:
+            nx = res["next"]
+            st.success(f"Next call recorded: **{nx['signal']}** for the session of {nx['for_session']} "
+                       f"(P big day {nx['p']:.0%}). It is shown at the top of this tab.")
     render_verdict(full=False)
 
 # ---------------------------- tab 2: enter trade ----------------------------
